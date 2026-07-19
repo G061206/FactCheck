@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AI 事实核验设置</title>
+    <link rel="stylesheet" href="./options.css">
+  </head>
+  <body>
+    <main class="page">
+      <header class="page-header">
+        <div class="brand-mark" aria-hidden="true">✓</div>
+        <div>
+          <h1>AI 事实核验</h1>
+          <p>配置模型、搜索证据、站点权限和本地缓存。</p>
+        </div>
+      </header>
+
+      <div class="layout">
+        <section class="panel panel-primary">
+          <div class="section-head">
+            <div>
+              <h2>模型服务</h2>
+              <p>OpenAI-compatible API</p>
+            </div>
+            <span class="status-pill">本机保存</span>
+          </div>
+          <div id="openaiFields" class="provider-fields">
+            <label class="field">
+              <span>Provider 预设</span>
+              <select id="providerPreset">
+                <option value="dashscope">百炼 DashScope</option>
+                <option value="openai">OpenAI</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="custom">自定义</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>API Key</span>
+              <input id="openaiApiKey" type="password" autocomplete="off" placeholder="sk-...">
+            </label>
+            <label class="field span-2">
+              <span>Base URL</span>
+              <input id="openaiBaseUrl" type="url" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1">
+            </label>
+            <label class="field span-2">
+              <span>模型</span>
+              <input id="openaiModel" type="text" placeholder="qwen3.6-plus">
+            </label>
+          </div>
+        </section>
+
+        <aside class="side-stack">
+          <section class="panel">
+            <div class="section-head">
+              <div>
+                <h2>搜索证据</h2>
+                <p>Brave Search</p>
+              </div>
+            </div>
+            <label class="field">
+              <span>API Key</span>
+              <input id="braveSearchApiKey" type="password" autocomplete="off" placeholder="BSA...">
+            </label>
+          </section>
+
+          <section class="panel">
+            <div class="section-head">
+              <div>
+                <h2>本地缓存</h2>
+                <p>相同文本约 6 小时</p>
+              </div>
+            </div>
+            <label class="check check-card"><input id="saveHistory" type="checkbox"> 保存核验报告缓存</label>
+          </section>
+        </aside>
+
+        <section class="panel span-all">
+          <div class="section-head">
+            <div>
+              <h2>启用站点</h2>
+              <p>默认常驻知乎和微信公众号</p>
+            </div>
+          </div>
+          <div class="site-grid">
+            <label class="check check-card"><input type="checkbox" data-site="zhihu"> 知乎</label>
+            <label class="check check-card"><input type="checkbox" data-site="weixin"> 微信公众号</label>
+            <label class="check check-card"><input type="checkbox" data-site="weibo"> 微博</label>
+            <label class="check check-card"><input type="checkbox" data-site="x"> X</label>
+            <label class="check check-card"><input type="checkbox" data-site="medium"> Medium</label>
+            <label class="check check-card"><input type="checkbox" data-site="generic"> 通用网页</label>
+          </div>
+        </section>
+      </div>
+
+      <footer>
+        <span id="status" role="status"></span>
+        <button id="save">保存设置</button>
+      </footer>
+    </main>
+    <script src="./options.js" type="module"></script>
+  </body>
+</html>

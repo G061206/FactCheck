@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build and test output
+dist/
+build/
+coverage/
+playwright-report/
+test-results/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Logs and temporary files
+*.log
+*.tmp
+*.cache
+
+# Packaged extensions and local backups
+*.zip
+backups/
+
+# Editor and operating-system files
+.DS_Store
+Thumbs.db
