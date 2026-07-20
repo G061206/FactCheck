@@ -19,7 +19,10 @@ chrome.action.onClicked.addListener(async (tab) => {
     try {
       await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        files: ["src/content/content.js"]
+        files: [
+          "src/content/zhihu-extractor.js",
+          "src/content/content.js"
+        ]
       });
       await chrome.tabs.sendMessage(tab.id, { type: FACTCHECK_MESSAGE.TOGGLE });
     } catch (error) {

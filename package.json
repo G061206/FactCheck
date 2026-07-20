@@ -6,8 +6,9 @@
   "scripts": {
     "api:dev": "node apps/api/src/server.mjs",
     "api:test": "node apps/api/tests/factcheck.test.mjs",
+    "extension:test": "node apps/extension/tests/zhihu-extractor.test.mjs",
     "extension:sync-shared": "node scripts/sync-extension-shared.mjs",
-    "check:extension": "npm run extension:sync-shared && node scripts/validate-extension.mjs",
+    "check:extension": "npm run extension:sync-shared && npm run extension:test && node scripts/validate-extension.mjs",
     "test": "npm run api:test && npm run check:extension"
   },
   "engines": {

@@ -45,7 +45,10 @@
         "https://*.zhihu.com/*",
         "https://mp.weixin.qq.com/*"
       ],
-      "js": ["src/content/content.js"],
+      "js": [
+        "src/content/zhihu-extractor.js",
+        "src/content/content.js"
+      ],
       "run_at": "document_idle",
       "all_frames": false
     }
