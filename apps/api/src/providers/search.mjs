@@ -4,6 +4,8 @@ import { createId } from "../utils.mjs";
 
 const DEFAULT_BING_ENDPOINT = "https://api.bing.microsoft.com/v7.0/search";
 const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
+const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export async function searchEvidenceForClaims(claims, options = {}) {
   const braveApiKey = options.braveApiKey || process.env.BRAVE_SEARCH_API_KEY;
@@ -35,7 +37,7 @@ export async function searchEvidenceForClaims(claims, options = {}) {
     const ids = [];
 
     for (const result of results) {
-      const key = result.url;
+      const key = normalizeExternalUrl(result.url);
       if (!key) {
         continue;
       }
@@ -45,12 +47,12 @@ export async function searchEvidenceForClaims(claims, options = {}) {
         source = {
           id: createId("src"),
           title: result.title,
-          url: result.url,
+          url: key,
           publisher: result.publisher,
           publishedAt: result.publishedAt,
           retrievedAt: new Date().toISOString(),
           snippet: result.snippet,
-          reliabilityHint: inferReliability(result.url)
+          reliabilityHint: inferReliability(key)
         };
         sourcesByUrl.set(key, source);
       }
@@ -189,32 +191,25 @@ async function fetchSearchJson(url, headers, providerName) {
   const proxy = resolveHttpProxy(url);
 
   if (proxy) {
-    try {
-      return await fetchSearchJsonViaProxy(url, headers, providerName, proxy);
-    } catch {
-      // Fall back to direct fetch below; some environments expose a proxy env var
-      // even when direct access is the healthier path.
-    }
+    return fetchSearchJsonViaProxy(url, headers, providerName, proxy);
   }
 
   try {
-    const response = await fetch(url, { headers });
+    const response = await fetchWithLimits(url, {
+      headers: sanitizeHeaders(headers),
+      redirect: "error"
+    });
 
     if (!response.ok) {
       throw createProviderError(providerName, response.status);
     }
 
-    return await response.json();
+    return await readLimitedJson(response);
   } catch (error) {
     if (error.isProviderStatusError) {
       throw error;
     }
-
-    if (!proxy) {
-      throw error;
-    }
-
-    return await fetchSearchJsonViaProxy(url, headers, providerName, proxy);
+    throw error;
   }
 }
 
@@ -335,16 +330,25 @@ function openTlsSocket(socket, servername) {
 function writeHttpRequest(socket, url, headers) {
   return new Promise((resolve, reject) => {
     const chunks = [];
-    socket.on("data", (chunk) => chunks.push(chunk));
+    let size = 0;
+    socket.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > MAX_RESPONSE_BYTES) {
+        socket.destroy(new Error("Search proxy response too large."));
+        return;
+      }
+      chunks.push(chunk);
+    });
     socket.once("end", () => resolve(Buffer.concat(chunks)));
     socket.once("error", reject);
 
     const path = `${url.pathname}${url.search}`;
+    const safeHeaders = sanitizeHeaders(headers);
     const headerLines = [
       `GET ${path} HTTP/1.1`,
       `Host: ${url.host}`,
       "Connection: close",
-      ...Object.entries(headers).map(([key, value]) => `${key}: ${value}`)
+      ...Object.entries(safeHeaders).map(([key, value]) => `${key}: ${value}`)
     ];
     socket.write(`${headerLines.join("\r\n")}\r\n\r\n`);
   });
@@ -410,20 +414,123 @@ function cleanSnippet(value) {
 function inferReliability(urlValue) {
   try {
     const hostname = new URL(urlValue).hostname.toLowerCase();
-    if (hostname.endsWith(".gov.cn") || hostname.endsWith(".gov") || hostname.includes("court.gov")) {
+    if (hostname.endsWith(".gov.cn") || hostname.endsWith(".gov") || isDomainOrSubdomain(hostname, "court.gov")) {
       return "official";
     }
-    if (hostname.endsWith(".edu") || hostname.includes("who.int") || hostname.includes("nature.com") || hostname.includes("sciencedirect.com")) {
+    if (
+      hostname.endsWith(".edu") ||
+      ["who.int", "nature.com", "sciencedirect.com"].some((domain) => isDomainOrSubdomain(hostname, domain))
+    ) {
       return "academic";
     }
-    if (hostname.includes("wikipedia.org") || hostname.includes("baike.baidu.com")) {
+    if (["wikipedia.org", "baike.baidu.com"].some((domain) => isDomainOrSubdomain(hostname, domain))) {
       return "reference";
     }
-    if (hostname.includes("reuters.com") || hostname.includes("apnews.com") || hostname.includes("xinhuanet.com") || hostname.includes("thepaper.cn")) {
+    if (
+      ["reuters.com", "apnews.com", "xinhuanet.com", "thepaper.cn"]
+        .some((domain) => isDomainOrSubdomain(hostname, domain))
+    ) {
       return "news";
     }
   } catch {
     return "unknown";
   }
   return "unknown";
+}
+
+function normalizeExternalUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      return "";
+    }
+    return url.toString();
+  } catch {
+    return "";
+  }
+}
+
+function isDomainOrSubdomain(hostname, domain) {
+  return hostname === domain || hostname.endsWith(`.${domain}`);
+}
+
+function sanitizeHeaders(headers = {}) {
+  return Object.fromEntries(
+    Object.entries(headers).map(([key, value]) => {
+      const safeKey = String(key).toLowerCase();
+      if (!/^[a-z0-9-]+$/.test(safeKey)) {
+        throw new Error("Invalid search header name.");
+      }
+      return [safeKey, String(value || "").replace(/[\r\n]/g, "").slice(0, 4096)];
+    })
+  );
+}
+
+async function fetchWithLimits(url, options) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error("Search request timed out.");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readLimitedJson(response) {
+  const declaredLength = Number(response.headers.get("content-length") || 0);
+  if (declaredLength > MAX_RESPONSE_BYTES) {
+    throw new Error("Search response too large.");
+  }
+  const text = await readLimitedText(response, MAX_RESPONSE_BYTES);
+  return JSON.parse(text);
+}
+
+async function readLimitedText(response, maxBytes) {
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error("Search response too large.");
+    }
+    return text;
+  }
+  const chunks = [];
+  let size = 0;
+  const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+  while (true) {
+    const { done, value } = await readWithDeadline(reader, deadline);
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new Error("Search response too large.");
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks, size).toString("utf8");
+}
+
+function readWithDeadline(reader, deadline) {
+  return new Promise((resolve, reject) => {
+    const remaining = Math.max(1, deadline - Date.now());
+    const timer = setTimeout(() => {
+      void reader.cancel();
+      reject(new Error("Search response timed out."));
+    }, remaining);
+    reader.read().then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
 }

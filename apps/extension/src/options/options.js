@@ -9,6 +9,7 @@ const openaiBaseUrl = document.querySelector("#openaiBaseUrl");
 const openaiModel = document.querySelector("#openaiModel");
 const braveSearchApiKey = document.querySelector("#braveSearchApiKey");
 const siteInputs = [...document.querySelectorAll("[data-site]")];
+const CACHE_PREFIX = "factcheckCache:";
 
 load();
 
@@ -46,6 +47,18 @@ async function load() {
 }
 
 async function save() {
+  let normalizedBaseUrl = "";
+  try {
+    normalizedBaseUrl = validateProviderBaseUrl(
+      openaiBaseUrl.value.trim() ||
+      PROVIDER_PRESETS[providerPreset.value]?.baseUrl ||
+      DEFAULT_SETTINGS.aiProvider.openaiBaseUrl
+    );
+  } catch (error) {
+    status.textContent = error.message;
+    return;
+  }
+
   const enabledSites = {};
   for (const input of siteInputs) {
     enabledSites[input.dataset.site] = input.checked;
@@ -62,13 +75,16 @@ async function save() {
         type: "openaiApiKey",
         providerPreset: providerPreset.value,
         openaiApiKey: openaiApiKey.value.trim(),
-        openaiBaseUrl: openaiBaseUrl.value.trim() || selectedPreset?.baseUrl || DEFAULT_SETTINGS.aiProvider.openaiBaseUrl,
+        openaiBaseUrl: normalizedBaseUrl || selectedPreset?.baseUrl || DEFAULT_SETTINGS.aiProvider.openaiBaseUrl,
         openaiModel: openaiModel.value.trim() || selectedPreset?.model || DEFAULT_SETTINGS.aiProvider.openaiModel,
         braveSearchApiKey: braveSearchApiKey.value.trim()
       },
       enabledSites
     }
   });
+  if (!saveHistory.checked) {
+    await clearCachedReports();
+  }
 
   status.textContent = "已保存";
   setTimeout(() => {
@@ -125,4 +141,32 @@ function providerMatchesPreset(provider, preset) {
 
 function normalizeUrl(value) {
   return String(value || "").trim().replace(/\/+$/, "");
+}
+
+function validateProviderBaseUrl(value) {
+  try {
+    const url = new URL(String(value || "").trim());
+    const isLoopbackHttp = url.protocol === "http:" &&
+      (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]");
+    if (
+      (url.protocol !== "https:" && !isLoopbackHttp) ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    ) {
+      throw new Error("unsafe provider URL");
+    }
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    throw new Error("Base URL 必须使用 HTTPS；仅本机开发地址可使用 HTTP。");
+  }
+}
+
+async function clearCachedReports() {
+  const all = await chrome.storage.local.get(null);
+  const keys = Object.keys(all).filter((key) => key.startsWith(CACHE_PREFIX));
+  if (keys.length) {
+    await chrome.storage.local.remove(keys);
+  }
 }

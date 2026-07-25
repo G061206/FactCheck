@@ -1,6 +1,8 @@
 import { createId } from "../utils.js";
 
 const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
+const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export async function searchEvidenceForClaims(claims, options = {}) {
   if (!options.braveApiKey) {
@@ -28,23 +30,24 @@ export async function searchEvidenceForClaims(claims, options = {}) {
     const ids = [];
 
     for (const result of results) {
-      if (!result.url) {
+      const safeResultUrl = normalizeExternalUrl(result.url);
+      if (!safeResultUrl) {
         continue;
       }
 
-      let source = sourcesByUrl.get(result.url);
+      let source = sourcesByUrl.get(safeResultUrl);
       if (!source) {
         source = {
           id: createId("src"),
           title: result.title,
-          url: result.url,
+          url: safeResultUrl,
           publisher: result.publisher,
           publishedAt: result.publishedAt,
           retrievedAt: new Date().toISOString(),
           snippet: result.snippet,
-          reliabilityHint: inferReliability(result.url)
+          reliabilityHint: inferReliability(safeResultUrl)
         };
-        sourcesByUrl.set(result.url, source);
+        sourcesByUrl.set(safeResultUrl, source);
       }
       ids.push(source.id);
     }
@@ -74,10 +77,11 @@ async function braveSearch({ endpoint, apiKey, query, locale }) {
     url.searchParams.set("search_lang", "en");
   }
 
-  const response = await fetch(url, {
+  const response = await fetchWithLimits(url, {
+    redirect: "error",
     headers: {
       accept: "application/json",
-      "x-subscription-token": apiKey
+      "x-subscription-token": sanitizeHeaderValue(apiKey)
     }
   });
 
@@ -85,7 +89,7 @@ async function braveSearch({ endpoint, apiKey, query, locale }) {
     throw new Error(`Brave Search failed: ${response.status}`);
   }
 
-  const body = await response.json();
+  const body = await readLimitedJson(response);
   return (body.web?.results || []).map((item) => ({
     title: item.title || item.url,
     url: item.url,
@@ -171,20 +175,121 @@ function cleanSnippet(value) {
 function inferReliability(urlValue) {
   try {
     const hostname = new URL(urlValue).hostname.toLowerCase();
-    if (hostname.endsWith(".gov.cn") || hostname.endsWith(".gov") || hostname.includes("court.gov")) {
+    if (hostname.endsWith(".gov.cn") || hostname.endsWith(".gov") || isDomainOrSubdomain(hostname, "court.gov")) {
       return "official";
     }
-    if (hostname.endsWith(".edu") || hostname.includes("who.int") || hostname.includes("nature.com") || hostname.includes("sciencedirect.com")) {
+    if (
+      hostname.endsWith(".edu") ||
+      ["who.int", "nature.com", "sciencedirect.com"].some((domain) => isDomainOrSubdomain(hostname, domain))
+    ) {
       return "academic";
     }
-    if (hostname.includes("wikipedia.org") || hostname.includes("baike.baidu.com")) {
+    if (["wikipedia.org", "baike.baidu.com"].some((domain) => isDomainOrSubdomain(hostname, domain))) {
       return "reference";
     }
-    if (hostname.includes("reuters.com") || hostname.includes("apnews.com") || hostname.includes("xinhuanet.com") || hostname.includes("thepaper.cn")) {
+    if (
+      ["reuters.com", "apnews.com", "xinhuanet.com", "thepaper.cn"]
+        .some((domain) => isDomainOrSubdomain(hostname, domain))
+    ) {
       return "news";
     }
   } catch {
     return "unknown";
   }
   return "unknown";
+}
+
+function normalizeExternalUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      return "";
+    }
+    return url.toString();
+  } catch {
+    return "";
+  }
+}
+
+function isDomainOrSubdomain(hostname, domain) {
+  return hostname === domain || hostname.endsWith(`.${domain}`);
+}
+
+function sanitizeHeaderValue(value) {
+  return String(value || "").replace(/[\r\n]/g, "").trim().slice(0, 4096);
+}
+
+async function fetchWithLimits(url, options) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error("搜索请求超时。");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readLimitedJson(response) {
+  const declaredLength = Number(response.headers.get("content-length") || 0);
+  if (declaredLength > MAX_RESPONSE_BYTES) {
+    throw new Error("搜索响应过大。");
+  }
+  const text = await readLimitedText(response, MAX_RESPONSE_BYTES, "搜索响应过大。");
+  return JSON.parse(text);
+}
+
+async function readLimitedText(response, maxBytes, errorMessage) {
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw new Error(errorMessage);
+    }
+    return text;
+  }
+  const chunks = [];
+  let size = 0;
+  const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+  while (true) {
+    const { done, value } = await readWithDeadline(reader, deadline, "搜索响应超时。");
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new Error(errorMessage);
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+function readWithDeadline(reader, deadline, errorMessage) {
+  return new Promise((resolve, reject) => {
+    const remaining = Math.max(1, deadline - Date.now());
+    const timer = setTimeout(() => {
+      void reader.cancel();
+      reject(new Error(errorMessage));
+    }, remaining);
+    reader.read().then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
 }

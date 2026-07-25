@@ -103,6 +103,16 @@ npm run api:dev
 http://localhost:8787
 ```
 
+出于安全考虑，本地 API 默认只监听 `127.0.0.1`，浏览器跨域请求默认拒绝。若确需对外监听，必须同时配置：
+
+```text
+HOST=0.0.0.0
+FACTCHECK_API_TOKEN=<足够长的随机令牌>
+FACTCHECK_ALLOWED_ORIGINS=https://允许调用的前端域名
+```
+
+API 请求中的模型 Base URL 仅允许内置供应商地址。额外地址必须由服务端管理员通过逗号分隔的 `FACTCHECK_PROVIDER_BASE_URLS` 显式加入白名单。
+
 当前扩展采用纯插件模式，正常使用不需要启动这个 API。
 
 ## 核验流程

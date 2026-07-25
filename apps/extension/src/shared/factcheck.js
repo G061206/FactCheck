@@ -266,6 +266,12 @@ function hydrateAiReport({ aiResult, input, claims, evidenceBundle, options }) {
 
   const hydratedClaims = (report.claims || []).map((claim) => {
     const original = claimById.get(claim.id) || claims[0] || {};
+    const evidenceIds = sanitizeEvidenceIds(
+      claim.evidenceIds,
+      evidenceBundle.sources,
+      evidenceBundle.claimEvidence.get(original.id) || []
+    );
+    const hasEvidence = evidenceIds.length > 0;
     return {
       id: original.id || claim.id || createId("clm"),
       originalText: original.originalText || claim.originalText || "",
@@ -273,10 +279,12 @@ function hydrateAiReport({ aiResult, input, claims, evidenceBundle, options }) {
       type: original.type || claim.type || "general_fact",
       verificationMethod: original.verificationMethod || "search",
       searchQueries: original.searchQueries || [],
-      verdict: normalizeVerdict(claim.verdict),
-      confidence: normalizeConfidence(claim.confidence),
-      explanation: truncate(claim.explanation || "模型未提供解释。", 700),
-      evidenceIds: sanitizeEvidenceIds(claim.evidenceIds, evidenceBundle.sources)
+      verdict: hasEvidence ? normalizeVerdict(claim.verdict) : "uncertain",
+      confidence: hasEvidence ? normalizeConfidence(claim.confidence) : Math.min(normalizeConfidence(claim.confidence), 0.35),
+      explanation: hasEvidence
+        ? truncate(claim.explanation || "模型未提供解释。", 700)
+        : "没有与该主张直接对应的可验证证据，暂不能判断真伪。",
+      evidenceIds
     };
   });
   const hydratedIds = new Set(hydratedClaims.map((claim) => claim.id));
@@ -284,17 +292,25 @@ function hydrateAiReport({ aiResult, input, claims, evidenceBundle, options }) {
     claims.filter((claim) => !hydratedIds.has(claim.id)),
     evidenceBundle
   );
+  const completedClaims = hydratedClaims.length
+    ? [...hydratedClaims, ...missingClaims]
+    : buildFallbackClaims(claims, evidenceBundle);
+  const hasGroundedClaim = completedClaims.some((claim) => claim.evidenceIds.length > 0);
 
   return {
     id: createId("chk"),
     input: buildReportInput(input, options),
     summary: {
-      verdict: normalizeVerdict(report.summary?.verdict),
-      confidence: normalizeConfidence(report.summary?.confidence),
-      oneSentence: truncate(report.summary?.oneSentence || "已完成基于证据的核验。", 240),
+      verdict: hasGroundedClaim ? normalizeVerdict(report.summary?.verdict) : "uncertain",
+      confidence: hasGroundedClaim
+        ? normalizeConfidence(report.summary?.confidence)
+        : Math.min(normalizeConfidence(report.summary?.confidence), 0.35),
+      oneSentence: hasGroundedClaim
+        ? truncate(report.summary?.oneSentence || "已完成基于证据的核验。", 240)
+        : "当前没有与待核实主张直接对应的充分证据，暂不能给出确定结论。",
       caveats: sanitizeCaveats(report.summary?.caveats)
     },
-    claims: hydratedClaims.length ? [...hydratedClaims, ...missingClaims] : buildFallbackClaims(claims, evidenceBundle),
+    claims: completedClaims,
     sources: evidenceBundle.sources,
     evidenceStats: buildEvidenceStats(evidenceBundle),
     model: aiResult.model
@@ -421,9 +437,11 @@ function normalizeConfidence(value) {
   return clamp(number, 0, 1);
 }
 
-function sanitizeEvidenceIds(ids, sources) {
+function sanitizeEvidenceIds(ids, sources, claimSourceIds = []) {
   const allowed = new Set(sources.map((source) => source.id));
-  return [...new Set(Array.isArray(ids) ? ids : [])].filter((id) => allowed.has(id));
+  const allowedForClaim = new Set(claimSourceIds);
+  return [...new Set(Array.isArray(ids) ? ids : [])]
+    .filter((id) => allowed.has(id) && allowedForClaim.has(id));
 }
 
 function sanitizeCaveats(caveats) {

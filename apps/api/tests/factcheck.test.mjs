@@ -46,7 +46,7 @@ const apiKeyResult = await runFactCheck(
     provider: {
       type: "openaiApiKey",
       apiKey: "sk-test",
-      baseUrl: "https://example.test/v1",
+      baseUrl: "https://api.openai.com/v1",
       model: "test-model"
     }
   },
@@ -96,6 +96,8 @@ assert.match(calculationEvidence.sources[0].snippet, /83\.33%/);
 assert.match(calculationEvidence.sources[1].snippet, /42\.22%/);
 
 const originalFetch = globalThis.fetch;
+const originalNoProxy = process.env.NO_PROXY;
+process.env.NO_PROXY = [originalNoProxy, "api.search.brave.com"].filter(Boolean).join(",");
 globalThis.fetch = async (url, options) => {
   assert.equal(url.hostname, "api.search.brave.com");
   assert.equal(options.headers["x-subscription-token"], "brave-test");
@@ -135,6 +137,11 @@ try {
   assert.deepEqual(evidence.claimEvidence.get("clm_test"), [evidence.sources[0].id]);
 } finally {
   globalThis.fetch = originalFetch;
+  if (originalNoProxy === undefined) {
+    delete process.env.NO_PROXY;
+  } else {
+    process.env.NO_PROXY = originalNoProxy;
+  }
 }
 
 globalThis.fetch = async () => Response.json({
@@ -163,7 +170,7 @@ try {
       provider: {
         type: "openaiApiKey",
         apiKey: "sk-test",
-        baseUrl: "https://example.test/v1",
+        baseUrl: "https://api.openai.com/v1",
         model: "test-model"
       },
       pageTitle: "测试",

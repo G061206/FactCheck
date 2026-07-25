@@ -7,7 +7,9 @@
   const FACTCHECK_MESSAGE = {
     CHECK: "FACTCHECK_CHECK",
     TOGGLE: "FACTCHECK_TOGGLE",
-    PROGRESS: "FACTCHECK_PROGRESS"
+    PROGRESS: "FACTCHECK_PROGRESS",
+    GET_PUBLIC_SETTINGS: "FACTCHECK_GET_PUBLIC_SETTINGS",
+    UPDATE_BALL_POSITION: "FACTCHECK_UPDATE_BALL_POSITION"
   };
 
   const CHECK_PROGRESS_STEPS = [
@@ -44,15 +46,6 @@
   ];
 
   const DEFAULT_SETTINGS = {
-    saveHistory: false,
-    aiProvider: {
-      type: "openaiApiKey",
-      providerPreset: "dashscope",
-      openaiApiKey: "",
-      openaiBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-      openaiModel: "qwen3.6-plus",
-      braveSearchApiKey: ""
-    },
     enabledSites: {
       zhihu: true,
       weixin: true,
@@ -97,17 +90,16 @@
   }
 
   async function loadSettings() {
-    const result = await chrome.storage.local.get({ factcheckSettings: DEFAULT_SETTINGS });
+    const result = await chrome.runtime.sendMessage({
+      type: FACTCHECK_MESSAGE.GET_PUBLIC_SETTINGS
+    });
+    const publicSettings = result?.ok ? result.settings : {};
     return {
       ...DEFAULT_SETTINGS,
-      ...result.factcheckSettings,
-      aiProvider: {
-        ...DEFAULT_SETTINGS.aiProvider,
-        ...(result.factcheckSettings?.aiProvider || {})
-      },
+      ...publicSettings,
       enabledSites: {
         ...DEFAULT_SETTINGS.enabledSites,
-        ...(result.factcheckSettings?.enabledSites || {})
+        ...(publicSettings?.enabledSites || {})
       }
     };
   }
@@ -379,17 +371,20 @@
         const evidenceHtml = (claim.evidenceIds || [])
           .map((id) => sourceMap.get(id))
           .filter(Boolean)
-          .map((source) => source.url ? `
-            <a class="fc-source" href="${escapeAttr(source.url)}" target="_blank" rel="noreferrer">
-              <span>${escapeHtml(source.title || source.url)}</span>
-              <small>${escapeHtml(source.publisher || source.reliabilityHint || "source")}</small>
-            </a>
-          ` : `
-            <div class="fc-source">
-              <span>${escapeHtml(source.title || source.publisher || "本地证据")}</span>
-              <small>${escapeHtml(source.snippet || source.publisher || source.reliabilityHint || "source")}</small>
-            </div>
-          `)
+          .map((source) => {
+            const safeSourceUrl = sanitizeExternalUrl(source.url);
+            return safeSourceUrl ? `
+              <a class="fc-source" href="${escapeAttr(safeSourceUrl)}" target="_blank" rel="noopener noreferrer">
+                <span>${escapeHtml(source.title || safeSourceUrl)}</span>
+                <small>${escapeHtml(source.publisher || source.reliabilityHint || "source")}</small>
+              </a>
+            ` : `
+              <div class="fc-source">
+                <span>${escapeHtml(source.title || source.publisher || "本地证据")}</span>
+                <small>${escapeHtml(source.snippet || source.publisher || source.reliabilityHint || "source")}</small>
+              </div>
+            `;
+          })
           .join("");
         const explanation = humanizeEvidenceIds(claim.explanation || "暂无解释。", evidenceSources);
         const queryHtml = (claim.searchQueries || [])
@@ -763,13 +758,11 @@
       setTimeout(() => {
         suppressNextClick = false;
       }, 0);
-      await chrome.storage.local.set({
-        factcheckSettings: {
-          ...state.settings,
-          ballPosition: {
-            left: Math.round(rect.left),
-            top: Math.round(rect.top)
-          }
+      await chrome.runtime.sendMessage({
+        type: FACTCHECK_MESSAGE.UPDATE_BALL_POSITION,
+        payload: {
+          left: Math.round(rect.left),
+          top: Math.round(rect.top)
         }
       });
     });
@@ -795,6 +788,9 @@
   function sanitizeUrl(value) {
     try {
       const url = new URL(value);
+      if (!["http:", "https:"].includes(url.protocol)) {
+        return "";
+      }
       for (const key of [...url.searchParams.keys()]) {
         if (/^(utm_|spm|fbclid|gclid|from|share_)/i.test(key)) {
           url.searchParams.delete(key);
@@ -802,7 +798,19 @@
       }
       return url.toString();
     } catch {
-      return value;
+      return "";
+    }
+  }
+
+  function sanitizeExternalUrl(value) {
+    try {
+      const url = new URL(String(value || ""));
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+        return "";
+      }
+      return url.toString();
+    } catch {
+      return "";
     }
   }
 
