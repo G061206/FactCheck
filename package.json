@@ -1,12 +1,12 @@
 {
   "name": "factcheck-floating-ball",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
     "api:dev": "node apps/api/src/server.mjs",
     "api:test": "node apps/api/tests/factcheck.test.mjs && node apps/api/tests/security.test.mjs",
-    "extension:test": "node apps/extension/tests/zhihu-extractor.test.mjs && node apps/extension/tests/security.test.mjs",
+    "extension:test": "node apps/extension/tests/zhihu-extractor.test.mjs && node apps/extension/tests/security.test.mjs && node apps/extension/tests/byok.test.mjs",
     "extension:sync-shared": "node scripts/sync-extension-shared.mjs",
     "check:extension": "npm run extension:sync-shared && npm run extension:test && node scripts/validate-extension.mjs",
     "test": "npm run api:test && npm run check:extension"

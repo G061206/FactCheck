@@ -3,7 +3,7 @@ const DEFAULT_OPENAI_MODEL = "gpt-4.1-mini";
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-export async function extractCheckableClaimsWithOpenAI({ input }) {
+export async function extractCheckableClaimsWithOpenAI({ input, signal }) {
   const provider = normalizeOpenAIProvider(input.provider);
   if (!provider.apiKey) {
     return null;
@@ -59,11 +59,11 @@ export async function extractCheckableClaimsWithOpenAI({ input }) {
     requestBody.enable_thinking = false;
   }
 
-  const body = await postChatCompletionJson(provider, requestBody);
+  const body = await postChatCompletionJson(provider, requestBody, signal);
   return normalizeGeneratedReport(body);
 }
 
-export async function generateWithOpenAI({ input, claims, sources, claimEvidence }) {
+export async function generateWithOpenAI({ input, claims, sources, claimEvidence, signal }) {
   const provider = normalizeOpenAIProvider(input.provider);
   if (!provider.apiKey) {
     return null;
@@ -143,7 +143,7 @@ export async function generateWithOpenAI({ input, claims, sources, claimEvidence
     requestBody.enable_thinking = false;
   }
 
-  const body = await postChatCompletionJson(provider, requestBody);
+  const body = await postChatCompletionJson(provider, requestBody, signal);
   return {
     model: {
       provider: "openai-compatible",
@@ -151,6 +151,36 @@ export async function generateWithOpenAI({ input, claims, sources, claimEvidence
       generatedAt: new Date().toISOString()
     },
     report: normalizeGeneratedReport(body)
+  };
+}
+
+export async function testOpenAIConnection(rawProvider = {}, options = {}) {
+  const provider = normalizeOpenAIProvider(rawProvider);
+  if (!provider.apiKey) {
+    const error = new Error("请先填写模型 API Key。");
+    error.code = "CONFIG_REQUIRED";
+    throw error;
+  }
+
+  const requestBody = {
+    model: provider.model,
+    temperature: 0,
+    max_tokens: 1,
+    messages: [
+      {
+        role: "user",
+        content: "Reply with OK."
+      }
+    ]
+  };
+  if (shouldDisableDashScopeThinking(provider)) {
+    requestBody.enable_thinking = false;
+  }
+  await postChatCompletion(provider, requestBody, options.signal);
+
+  return {
+    ok: true,
+    model: provider.model
   };
 }
 
@@ -164,7 +194,25 @@ export function normalizeOpenAIProvider(provider = {}) {
   };
 }
 
-async function postChatCompletionJson(provider, requestBody) {
+async function postChatCompletionJson(provider, requestBody, signal) {
+  const body = await postChatCompletion(provider, requestBody, signal);
+  const content = body.choices?.[0]?.message?.content;
+  if (!content) {
+    const error = new Error("模型返回了空内容。");
+    error.code = "PROVIDER_RESPONSE_INVALID";
+    throw error;
+  }
+
+  try {
+    return JSON.parse(content);
+  } catch {
+    const error = new Error("模型返回的 JSON 无法解析。");
+    error.code = "PROVIDER_RESPONSE_INVALID";
+    throw error;
+  }
+}
+
+async function postChatCompletion(provider, requestBody, signal) {
   const baseUrl = provider.baseUrl.replace(/\/+$/, "");
   const response = await fetchWithLimits(`${baseUrl}/chat/completions`, {
     method: "POST",
@@ -174,19 +222,15 @@ async function postChatCompletionJson(provider, requestBody) {
       "content-type": "application/json"
     },
     body: JSON.stringify(requestBody)
-  });
+  }, signal);
 
   if (!response.ok) {
-    throw new Error(`OpenAI-compatible provider failed: ${response.status}`);
+    const error = new Error(`模型接口返回 HTTP ${response.status}。`);
+    error.code = providerErrorCode(response.status);
+    throw error;
   }
 
-  const body = await readLimitedJson(response);
-  const content = body.choices?.[0]?.message?.content;
-  if (!content) {
-    throw new Error("OpenAI-compatible provider returned empty content.");
-  }
-
-  return JSON.parse(content);
+  return readLimitedJson(response);
 }
 
 function normalizeGeneratedReport(value) {
@@ -232,9 +276,15 @@ function sanitizeHeaderValue(value) {
   return String(value || "").replace(/[\r\n]/g, "").trim().slice(0, 4096);
 }
 
-async function fetchWithLimits(url, options) {
+async function fetchWithLimits(url, options, externalSignal) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const abortFromCaller = () => controller.abort();
+  if (externalSignal?.aborted) {
+    controller.abort();
+  } else {
+    externalSignal?.addEventListener("abort", abortFromCaller, { once: true });
+  }
   try {
     return await fetch(url, {
       ...options,
@@ -242,12 +292,23 @@ async function fetchWithLimits(url, options) {
     });
   } catch (error) {
     if (controller.signal.aborted) {
-      throw new Error("模型请求超时。");
+      const aborted = new Error(externalSignal?.aborted ? "模型请求已取消。" : "模型请求超时。");
+      aborted.code = externalSignal?.aborted ? "REQUEST_ABORTED" : "PROVIDER_TIMEOUT";
+      throw aborted;
     }
     throw error;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", abortFromCaller);
   }
+}
+
+function providerErrorCode(status) {
+  if (status === 401 || status === 403) return "PROVIDER_AUTH_FAILED";
+  if (status === 404) return "PROVIDER_NOT_FOUND";
+  if (status === 408 || status === 504) return "PROVIDER_TIMEOUT";
+  if (status === 429) return "PROVIDER_QUOTA_EXCEEDED";
+  return "PROVIDER_ERROR";
 }
 
 async function readLimitedJson(response) {

@@ -24,6 +24,7 @@ const DEFAULT_DEPS = {
 export async function runFactCheck(rawInput, deps = {}, options = {}) {
   const resolvedDeps = { ...DEFAULT_DEPS, ...deps };
   const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
+  throwIfAborted(options.signal);
 
   await emitProgress(onProgress, "prepare", "active", "正在清理文本并读取模型配置。");
   const input = normalizeInput(rawInput);
@@ -38,7 +39,7 @@ export async function runFactCheck(rawInput, deps = {}, options = {}) {
   }
 
   await emitProgress(onProgress, "extract", "active", "正在让 LLM 从原文中列出需要查证的事实。");
-  const claims = await resolveClaims(input, resolvedDeps);
+  const claims = await resolveClaims(input, resolvedDeps, options.signal);
   await emitProgress(onProgress, "extract", "completed", `已提取 ${claims.length} 条待核实事实。`, {
     claimCount: claims.length
   });
@@ -49,7 +50,7 @@ export async function runFactCheck(rawInput, deps = {}, options = {}) {
   });
 
   await emitProgress(onProgress, "evidence", "active", "正在搜索网页证据并执行本地计算。");
-  const evidenceBundle = await collectEvidence(claims, input, resolvedDeps);
+  const evidenceBundle = await collectEvidence(claims, input, resolvedDeps, options.signal);
   await emitProgress(onProgress, "evidence", "completed", `已收集 ${evidenceBundle.sources.length} 个证据源。`, {
     sourceCount: evidenceBundle.sources.length
   });
@@ -63,12 +64,14 @@ export async function runFactCheck(rawInput, deps = {}, options = {}) {
       input,
       claims,
       sources: evidenceBundle.sources,
-      claimEvidence: evidenceBundle.claimEvidence
+      claimEvidence: evidenceBundle.claimEvidence,
+      signal: options.signal
     });
     await emitProgress(onProgress, "judge", "completed", "已完成证据对照和结论判断。");
   } catch (error) {
+    if (error?.code === "REQUEST_ABORTED") throw error;
     aiError = error;
-    console.warn("AI provider failed, using conservative fallback.", error.message);
+    console.warn("AI provider failed, using conservative fallback.", error?.code || "PROVIDER_ERROR");
     await emitProgress(onProgress, "judge", "completed", "模型判断未完成，正在转入保守降级报告。");
   }
 
@@ -101,33 +104,36 @@ async function emitProgress(onProgress, stage, status, detail = "", meta = {}) {
   }
 }
 
-async function resolveClaims(input, deps) {
+async function resolveClaims(input, deps, signal) {
   const fallbackClaims = extractClaims(input.text);
 
   try {
-    const extracted = await deps.extractClaimsWithOpenAI({ input, fallbackClaims });
+    const extracted = await deps.extractClaimsWithOpenAI({ input, fallbackClaims, signal });
     const claims = normalizeExtractedClaims(extracted);
     if (claims.length) {
       return claims;
     }
   } catch (error) {
-    console.warn("Claim extraction failed, using heuristic claims.", error.message);
+    if (error?.code === "REQUEST_ABORTED") throw error;
+    console.warn("Claim extraction failed, using heuristic claims.", error?.code || "PROVIDER_ERROR");
   }
 
   return fallbackClaims;
 }
 
-async function collectEvidence(claims, input, deps) {
+async function collectEvidence(claims, input, deps, signal) {
   let evidenceBundle = null;
 
   try {
     evidenceBundle = await deps.searchEvidenceForClaims(claims, {
       locale: input.locale,
       contextTitle: input.pageTitle,
-      braveApiKey: input.provider.braveSearchApiKey
+      braveApiKey: input.provider.braveSearchApiKey,
+      signal
     });
   } catch (error) {
-    console.warn("Search provider failed, continuing without external evidence.", error.message);
+    if (error?.code === "REQUEST_ABORTED") throw error;
+    console.warn("Search provider failed, continuing without external evidence.", error?.code || "SEARCH_ERROR");
     evidenceBundle = {
       sources: [],
       claimEvidence: new Map(claims.map((claim) => [claim.id, []])),
@@ -140,7 +146,7 @@ async function collectEvidence(claims, input, deps) {
     const calculationBundle = await deps.calculateEvidenceForClaims(claims);
     evidenceBundle = mergeEvidenceBundles(evidenceBundle, calculationBundle);
   } catch (error) {
-    console.warn("Calculation provider failed, continuing without calculated evidence.", error.message);
+    console.warn("Calculation provider failed, continuing without calculated evidence.", "CALCULATION_ERROR");
   }
 
   return evidenceBundle;
@@ -263,9 +269,16 @@ function normalizeExtractedClaims(extracted) {
 function hydrateAiReport({ aiResult, input, claims, evidenceBundle, options }) {
   const report = aiResult.report || {};
   const claimById = new Map(claims.map((claim) => [claim.id, claim]));
+  const seenClaimIds = new Set();
+  const generatedClaims = Array.isArray(report.claims) ? report.claims.slice(0, 8) : [];
 
-  const hydratedClaims = (report.claims || []).map((claim) => {
-    const original = claimById.get(claim.id) || claims[0] || {};
+  const hydratedClaims = generatedClaims.map((claim) => {
+    const claimId = typeof claim?.id === "string" ? claim.id : "";
+    const original = claimById.get(claimId);
+    if (!original || seenClaimIds.has(claimId)) {
+      return null;
+    }
+    seenClaimIds.add(claimId);
     const evidenceIds = sanitizeEvidenceIds(
       claim.evidenceIds,
       evidenceBundle.sources,
@@ -286,7 +299,7 @@ function hydrateAiReport({ aiResult, input, claims, evidenceBundle, options }) {
         : "没有与该主张直接对应的可验证证据，暂不能判断真伪。",
       evidenceIds
     };
-  });
+  }).filter(Boolean);
   const hydratedIds = new Set(hydratedClaims.map((claim) => claim.id));
   const missingClaims = buildFallbackClaims(
     claims.filter((claim) => !hydratedIds.has(claim.id)),
@@ -329,7 +342,7 @@ function buildFallbackReport({ input, claims, evidenceBundle, aiError, options }
         ? "已识别出可核验主张，但当前证据不足，暂不能给出确定结论。"
         : "这段内容没有识别到明确可核验的事实主张。",
       caveats: [
-        aiError ? `模型调用未完成：${truncate(aiError.message, 180)}` : "",
+        aiError ? publicModelFailure(aiError) : "",
         hasEvidence ? "当前为保守降级结果，建议检查模型配置以获得完整对比分析。" : "未配置外部搜索或未找到外部证据。",
         "事实核验结果不能替代法律、医疗、投资等专业意见。"
       ].filter(Boolean)
@@ -343,6 +356,31 @@ function buildFallbackReport({ input, claims, evidenceBundle, aiError, options }
       generatedAt: new Date().toISOString()
     }
   };
+}
+
+function publicModelFailure(error) {
+  if (error?.code === "REQUEST_ABORTED") {
+    return "模型调用因页面关闭或导航而取消。";
+  }
+  if (error?.code === "PROVIDER_AUTH_FAILED") {
+    return "模型鉴权失败，请检查 API Key。";
+  }
+  if (error?.code === "PROVIDER_QUOTA_EXCEEDED") {
+    return "模型额度不足或请求频率受限。";
+  }
+  if (error?.code === "PROVIDER_TIMEOUT") {
+    return "模型响应超时。";
+  }
+  return "模型调用未完成，请检查模型配置、额度或网络后重试。";
+}
+
+function throwIfAborted(signal) {
+  if (!signal?.aborted) {
+    return;
+  }
+  const error = new Error("核验请求已取消。");
+  error.code = "REQUEST_ABORTED";
+  throw error;
 }
 
 function buildEvidenceStats(evidenceBundle) {

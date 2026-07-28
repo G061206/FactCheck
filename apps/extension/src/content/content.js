@@ -69,11 +69,16 @@
     currentRequestId: null
   };
 
-  init();
+  const initialization = init();
 
   chrome.runtime.onMessage.addListener((message) => {
     if (message?.type === FACTCHECK_MESSAGE.TOGGLE) {
-      openPreview();
+      void initialization.then(async () => {
+        if (!state.shadow) {
+          mountUi();
+        }
+        await openPreview();
+      });
       return;
     }
     if (message?.type === FACTCHECK_MESSAGE.PROGRESS) {
@@ -105,6 +110,9 @@
   }
 
   function mountUi() {
+    if (state.shadow) {
+      return;
+    }
     const host = document.createElement("div");
     host.id = "factcheck-floating-root";
     host.setAttribute("aria-live", "polite");
@@ -113,7 +121,7 @@
     host.style.zIndex = "2147483647";
     host.style.pointerEvents = "none";
 
-    const shadow = host.attachShadow({ mode: "open" });
+    const shadow = host.attachShadow({ mode: "closed" });
     shadow.innerHTML = `
       <style>${styles()}</style>
       <button class="fc-ball" title="AI 事实核验" aria-label="AI 事实核验">
@@ -267,7 +275,10 @@
     state.shadow.querySelector(".fc-drawer-body [data-action='back']").addEventListener("click", renderCaptureOptions);
   }
 
-  async function startCheck() {
+  async function startCheck(event) {
+    if (!event?.isTrusted) {
+      return;
+    }
     if (!state.currentPayload || state.isChecking) {
       return;
     }
@@ -665,22 +676,27 @@
   }
 
   function detectSite(hostname) {
-    if (hostname.endsWith("zhihu.com")) {
+    if (isDomainOrSubdomain(hostname, "zhihu.com")) {
       return "zhihu";
     }
     if (hostname === "mp.weixin.qq.com") {
       return "weixin";
     }
-    if (hostname.endsWith("weibo.com")) {
+    if (isDomainOrSubdomain(hostname, "weibo.com")) {
       return "weibo";
     }
-    if (hostname === "x.com" || hostname.endsWith(".x.com")) {
+    if (isDomainOrSubdomain(hostname, "x.com")) {
       return "x";
     }
-    if (hostname.endsWith("medium.com")) {
+    if (isDomainOrSubdomain(hostname, "medium.com")) {
       return "medium";
     }
     return "generic";
+  }
+
+  function isDomainOrSubdomain(hostname, domain) {
+    const normalized = String(hostname || "").toLowerCase();
+    return normalized === domain || normalized.endsWith(`.${domain}`);
   }
 
   function isEnabledForSite(currentSite, settings) {
@@ -749,7 +765,7 @@
     });
 
     ball.addEventListener("pointerup", async (event) => {
-      if (!drag || drag.pointerId !== event.pointerId) {
+      if (!event.isTrusted || !drag || drag.pointerId !== event.pointerId) {
         return;
       }
       const rect = ball.getBoundingClientRect();

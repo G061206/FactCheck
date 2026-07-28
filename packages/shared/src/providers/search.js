@@ -3,6 +3,7 @@ import { createId } from "../utils.js";
 const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_SEARCH_REQUESTS = 8;
 
 export async function searchEvidenceForClaims(claims, options = {}) {
   if (!options.braveApiKey) {
@@ -19,17 +20,24 @@ export async function searchEvidenceForClaims(claims, options = {}) {
   let webSearchCount = 0;
 
   for (const claim of claims.slice(0, 6)) {
-    const query = buildSearchQuery(claim, options.contextTitle);
-    const results = await braveSearch({
-      endpoint: options.braveEndpoint || DEFAULT_BRAVE_ENDPOINT,
-      apiKey: options.braveApiKey,
-      query,
-      locale: options.locale || "zh-CN"
-    });
-    webSearchCount += 1;
+    const queries = buildSearchQueries(claim, options.contextTitle);
+    const results = [];
+    for (const query of queries) {
+      if (webSearchCount >= MAX_SEARCH_REQUESTS) {
+        break;
+      }
+      results.push(...await braveSearch({
+        endpoint: options.braveEndpoint || DEFAULT_BRAVE_ENDPOINT,
+        apiKey: options.braveApiKey,
+        query,
+        locale: options.locale || "zh-CN",
+        signal: options.signal
+      }));
+      webSearchCount += 1;
+    }
     const ids = [];
 
-    for (const result of results) {
+    for (const result of rankAndDedupeResults(results, claim)) {
       const safeResultUrl = normalizeExternalUrl(result.url);
       if (!safeResultUrl) {
         continue;
@@ -39,10 +47,10 @@ export async function searchEvidenceForClaims(claims, options = {}) {
       if (!source) {
         source = {
           id: createId("src"),
-          title: result.title,
+          title: truncateField(result.title, 240),
           url: safeResultUrl,
-          publisher: result.publisher,
-          publishedAt: result.publishedAt,
+          publisher: truncateField(result.publisher, 120),
+          publishedAt: truncateField(result.publishedAt, 80),
           retrievedAt: new Date().toISOString(),
           snippet: result.snippet,
           reliabilityHint: inferReliability(safeResultUrl)
@@ -63,10 +71,31 @@ export async function searchEvidenceForClaims(claims, options = {}) {
   };
 }
 
-async function braveSearch({ endpoint, apiKey, query, locale }) {
+function truncateField(value, maxLength) {
+  return String(value || "").trim().slice(0, maxLength);
+}
+
+export async function testBraveSearchConnection(apiKey, options = {}) {
+  if (!sanitizeHeaderValue(apiKey)) {
+    const error = new Error("请先填写 Brave Search API Key。");
+    error.code = "SEARCH_CONFIG_REQUIRED";
+    throw error;
+  }
+  const results = await braveSearch({
+    endpoint: options.endpoint || DEFAULT_BRAVE_ENDPOINT,
+    apiKey,
+    query: "fact checking",
+    locale: options.locale || "zh-CN",
+    signal: options.signal,
+    count: 1
+  });
+  return { ok: true, resultCount: results.length };
+}
+
+async function braveSearch({ endpoint, apiKey, query, locale, signal, count = 3 }) {
   const url = new URL(endpoint);
   url.searchParams.set("q", query);
-  url.searchParams.set("count", "3");
+  url.searchParams.set("count", String(count));
   url.searchParams.set("safesearch", "moderate");
 
   if (locale === "zh-CN") {
@@ -83,10 +112,12 @@ async function braveSearch({ endpoint, apiKey, query, locale }) {
       accept: "application/json",
       "x-subscription-token": sanitizeHeaderValue(apiKey)
     }
-  });
+  }, signal);
 
   if (!response.ok) {
-    throw new Error(`Brave Search failed: ${response.status}`);
+    const error = new Error(`Brave Search 返回 HTTP ${response.status}。`);
+    error.code = searchErrorCode(response.status);
+    throw error;
   }
 
   const body = await readLimitedJson(response);
@@ -97,6 +128,14 @@ async function braveSearch({ endpoint, apiKey, query, locale }) {
     publishedAt: item.age || item.page_age || "",
     snippet: cleanSnippet([item.description, ...(item.extra_snippets || [])].filter(Boolean).join(" "))
   }));
+}
+
+function buildSearchQueries(claim, contextTitle = "") {
+  const provided = Array.isArray(claim?.searchQueries)
+    ? claim.searchQueries.map((query) => String(query || "").trim().slice(0, 120)).filter(Boolean)
+    : [];
+  const fallback = buildSearchQuery({ ...claim, searchQueries: [] }, contextTitle);
+  return dedupeTerms([...provided, fallback]).filter(Boolean).slice(0, 2);
 }
 
 function buildSearchQuery(claim, contextTitle = "") {
@@ -116,6 +155,46 @@ function buildSearchQuery(claim, contextTitle = "") {
   ];
 
   return dedupeTerms(terms).slice(0, 10).join(" ").slice(0, 120);
+}
+
+function rankAndDedupeResults(results, claim) {
+  const byUrl = new Map();
+  for (const result of results) {
+    const url = normalizeExternalUrl(result.url);
+    if (!url || byUrl.has(url)) {
+      continue;
+    }
+    byUrl.set(url, {
+      ...result,
+      url,
+      score: scoreSearchResult(result, claim)
+    });
+  }
+  return [...byUrl.values()]
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+}
+
+function scoreSearchResult(result, claim) {
+  const reliabilityScores = {
+    official: 50,
+    academic: 40,
+    news: 30,
+    reference: 15,
+    unknown: 0
+  };
+  const reliability = inferReliability(result.url);
+  const haystack = `${result.title || ""} ${result.snippet || ""}`.toLowerCase();
+  const terms = dedupeTerms([
+    ...extractLatinTerms(claim?.normalizedClaim),
+    ...extractNumericTerms(claim?.normalizedClaim),
+    ...extractChineseTerms(claim?.normalizedClaim)
+  ]);
+  const relevance = terms.reduce(
+    (score, term) => score + (haystack.includes(String(term).toLowerCase()) ? 3 : 0),
+    0
+  );
+  return (reliabilityScores[reliability] || 0) + relevance;
 }
 
 function extractLatinTerms(value) {
@@ -180,7 +259,8 @@ function inferReliability(urlValue) {
     }
     if (
       hostname.endsWith(".edu") ||
-      ["who.int", "nature.com", "sciencedirect.com"].some((domain) => isDomainOrSubdomain(hostname, domain))
+      ["who.int", "nature.com", "sciencedirect.com", "pubmed.ncbi.nlm.nih.gov", "doi.org"]
+        .some((domain) => isDomainOrSubdomain(hostname, domain))
     ) {
       return "academic";
     }
@@ -188,7 +268,7 @@ function inferReliability(urlValue) {
       return "reference";
     }
     if (
-      ["reuters.com", "apnews.com", "xinhuanet.com", "thepaper.cn"]
+      ["reuters.com", "apnews.com", "xinhuanet.com", "thepaper.cn", "people.com.cn"]
         .some((domain) => isDomainOrSubdomain(hostname, domain))
     ) {
       return "news";
@@ -205,6 +285,13 @@ function normalizeExternalUrl(value) {
     if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
       return "";
     }
+    url.hash = "";
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^(utm_|spm|fbclid|gclid|from|share_)/i.test(key)) {
+        url.searchParams.delete(key);
+      }
+    }
+    url.searchParams.sort();
     return url.toString();
   } catch {
     return "";
@@ -219,19 +306,35 @@ function sanitizeHeaderValue(value) {
   return String(value || "").replace(/[\r\n]/g, "").trim().slice(0, 4096);
 }
 
-async function fetchWithLimits(url, options) {
+async function fetchWithLimits(url, options, externalSignal) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const abortFromCaller = () => controller.abort();
+  if (externalSignal?.aborted) {
+    controller.abort();
+  } else {
+    externalSignal?.addEventListener("abort", abortFromCaller, { once: true });
+  }
   try {
     return await fetch(url, { ...options, signal: controller.signal });
   } catch (error) {
     if (controller.signal.aborted) {
-      throw new Error("搜索请求超时。");
+      const aborted = new Error(externalSignal?.aborted ? "搜索请求已取消。" : "搜索请求超时。");
+      aborted.code = externalSignal?.aborted ? "REQUEST_ABORTED" : "SEARCH_TIMEOUT";
+      throw aborted;
     }
     throw error;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", abortFromCaller);
   }
+}
+
+function searchErrorCode(status) {
+  if (status === 401 || status === 403) return "SEARCH_AUTH_FAILED";
+  if (status === 429) return "SEARCH_QUOTA_EXCEEDED";
+  if (status === 408 || status === 504) return "SEARCH_TIMEOUT";
+  return "SEARCH_ERROR";
 }
 
 async function readLimitedJson(response) {
