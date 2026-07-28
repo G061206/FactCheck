@@ -1,6 +1,9 @@
 import { createId } from "../utils.js";
 
 const DEFAULT_BRAVE_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
+const REQUEST_TIMEOUT_MS = 15_000;
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_SEARCH_REQUESTS = 8;
 
 export async function searchEvidenceForClaims(claims, options = {}) {
   if (!options.braveApiKey) {
@@ -17,34 +20,42 @@ export async function searchEvidenceForClaims(claims, options = {}) {
   let webSearchCount = 0;
 
   for (const claim of claims.slice(0, 6)) {
-    const query = buildSearchQuery(claim, options.contextTitle);
-    const results = await braveSearch({
-      endpoint: options.braveEndpoint || DEFAULT_BRAVE_ENDPOINT,
-      apiKey: options.braveApiKey,
-      query,
-      locale: options.locale || "zh-CN"
-    });
-    webSearchCount += 1;
+    const queries = buildSearchQueries(claim, options.contextTitle);
+    const results = [];
+    for (const query of queries) {
+      if (webSearchCount >= MAX_SEARCH_REQUESTS) {
+        break;
+      }
+      results.push(...await braveSearch({
+        endpoint: options.braveEndpoint || DEFAULT_BRAVE_ENDPOINT,
+        apiKey: options.braveApiKey,
+        query,
+        locale: options.locale || "zh-CN",
+        signal: options.signal
+      }));
+      webSearchCount += 1;
+    }
     const ids = [];
 
-    for (const result of results) {
-      if (!result.url) {
+    for (const result of rankAndDedupeResults(results, claim)) {
+      const safeResultUrl = normalizeExternalUrl(result.url);
+      if (!safeResultUrl) {
         continue;
       }
 
-      let source = sourcesByUrl.get(result.url);
+      let source = sourcesByUrl.get(safeResultUrl);
       if (!source) {
         source = {
           id: createId("src"),
-          title: result.title,
-          url: result.url,
-          publisher: result.publisher,
-          publishedAt: result.publishedAt,
+          title: truncateField(result.title, 240),
+          url: safeResultUrl,
+          publisher: truncateField(result.publisher, 120),
+          publishedAt: truncateField(result.publishedAt, 80),
           retrievedAt: new Date().toISOString(),
           snippet: result.snippet,
-          reliabilityHint: inferReliability(result.url)
+          reliabilityHint: inferReliability(safeResultUrl)
         };
-        sourcesByUrl.set(result.url, source);
+        sourcesByUrl.set(safeResultUrl, source);
       }
       ids.push(source.id);
     }
@@ -60,10 +71,31 @@ export async function searchEvidenceForClaims(claims, options = {}) {
   };
 }
 
-async function braveSearch({ endpoint, apiKey, query, locale }) {
+function truncateField(value, maxLength) {
+  return String(value || "").trim().slice(0, maxLength);
+}
+
+export async function testBraveSearchConnection(apiKey, options = {}) {
+  if (!sanitizeHeaderValue(apiKey)) {
+    const error = new Error("请先填写 Brave Search API Key。");
+    error.code = "SEARCH_CONFIG_REQUIRED";
+    throw error;
+  }
+  const results = await braveSearch({
+    endpoint: options.endpoint || DEFAULT_BRAVE_ENDPOINT,
+    apiKey,
+    query: "fact checking",
+    locale: options.locale || "zh-CN",
+    signal: options.signal,
+    count: 1
+  });
+  return { ok: true, resultCount: results.length };
+}
+
+async function braveSearch({ endpoint, apiKey, query, locale, signal, count = 3 }) {
   const url = new URL(endpoint);
   url.searchParams.set("q", query);
-  url.searchParams.set("count", "3");
+  url.searchParams.set("count", String(count));
   url.searchParams.set("safesearch", "moderate");
 
   if (locale === "zh-CN") {
@@ -74,18 +106,21 @@ async function braveSearch({ endpoint, apiKey, query, locale }) {
     url.searchParams.set("search_lang", "en");
   }
 
-  const response = await fetch(url, {
+  const response = await fetchWithLimits(url, {
+    redirect: "error",
     headers: {
       accept: "application/json",
-      "x-subscription-token": apiKey
+      "x-subscription-token": sanitizeHeaderValue(apiKey)
     }
-  });
+  }, signal);
 
   if (!response.ok) {
-    throw new Error(`Brave Search failed: ${response.status}`);
+    const error = new Error(`Brave Search 返回 HTTP ${response.status}。`);
+    error.code = searchErrorCode(response.status);
+    throw error;
   }
 
-  const body = await response.json();
+  const body = await readLimitedJson(response);
   return (body.web?.results || []).map((item) => ({
     title: item.title || item.url,
     url: item.url,
@@ -93,6 +128,14 @@ async function braveSearch({ endpoint, apiKey, query, locale }) {
     publishedAt: item.age || item.page_age || "",
     snippet: cleanSnippet([item.description, ...(item.extra_snippets || [])].filter(Boolean).join(" "))
   }));
+}
+
+function buildSearchQueries(claim, contextTitle = "") {
+  const provided = Array.isArray(claim?.searchQueries)
+    ? claim.searchQueries.map((query) => String(query || "").trim().slice(0, 120)).filter(Boolean)
+    : [];
+  const fallback = buildSearchQuery({ ...claim, searchQueries: [] }, contextTitle);
+  return dedupeTerms([...provided, fallback]).filter(Boolean).slice(0, 2);
 }
 
 function buildSearchQuery(claim, contextTitle = "") {
@@ -112,6 +155,46 @@ function buildSearchQuery(claim, contextTitle = "") {
   ];
 
   return dedupeTerms(terms).slice(0, 10).join(" ").slice(0, 120);
+}
+
+function rankAndDedupeResults(results, claim) {
+  const byUrl = new Map();
+  for (const result of results) {
+    const url = normalizeExternalUrl(result.url);
+    if (!url || byUrl.has(url)) {
+      continue;
+    }
+    byUrl.set(url, {
+      ...result,
+      url,
+      score: scoreSearchResult(result, claim)
+    });
+  }
+  return [...byUrl.values()]
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+}
+
+function scoreSearchResult(result, claim) {
+  const reliabilityScores = {
+    official: 50,
+    academic: 40,
+    news: 30,
+    reference: 15,
+    unknown: 0
+  };
+  const reliability = inferReliability(result.url);
+  const haystack = `${result.title || ""} ${result.snippet || ""}`.toLowerCase();
+  const terms = dedupeTerms([
+    ...extractLatinTerms(claim?.normalizedClaim),
+    ...extractNumericTerms(claim?.normalizedClaim),
+    ...extractChineseTerms(claim?.normalizedClaim)
+  ]);
+  const relevance = terms.reduce(
+    (score, term) => score + (haystack.includes(String(term).toLowerCase()) ? 3 : 0),
+    0
+  );
+  return (reliabilityScores[reliability] || 0) + relevance;
 }
 
 function extractLatinTerms(value) {
@@ -171,20 +254,145 @@ function cleanSnippet(value) {
 function inferReliability(urlValue) {
   try {
     const hostname = new URL(urlValue).hostname.toLowerCase();
-    if (hostname.endsWith(".gov.cn") || hostname.endsWith(".gov") || hostname.includes("court.gov")) {
+    if (hostname.endsWith(".gov.cn") || hostname.endsWith(".gov") || isDomainOrSubdomain(hostname, "court.gov")) {
       return "official";
     }
-    if (hostname.endsWith(".edu") || hostname.includes("who.int") || hostname.includes("nature.com") || hostname.includes("sciencedirect.com")) {
+    if (
+      hostname.endsWith(".edu") ||
+      ["who.int", "nature.com", "sciencedirect.com", "pubmed.ncbi.nlm.nih.gov", "doi.org"]
+        .some((domain) => isDomainOrSubdomain(hostname, domain))
+    ) {
       return "academic";
     }
-    if (hostname.includes("wikipedia.org") || hostname.includes("baike.baidu.com")) {
+    if (["wikipedia.org", "baike.baidu.com"].some((domain) => isDomainOrSubdomain(hostname, domain))) {
       return "reference";
     }
-    if (hostname.includes("reuters.com") || hostname.includes("apnews.com") || hostname.includes("xinhuanet.com") || hostname.includes("thepaper.cn")) {
+    if (
+      ["reuters.com", "apnews.com", "xinhuanet.com", "thepaper.cn", "people.com.cn"]
+        .some((domain) => isDomainOrSubdomain(hostname, domain))
+    ) {
       return "news";
     }
   } catch {
     return "unknown";
   }
   return "unknown";
+}
+
+function normalizeExternalUrl(value) {
+  try {
+    const url = new URL(String(value || ""));
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      return "";
+    }
+    url.hash = "";
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^(utm_|spm|fbclid|gclid|from|share_)/i.test(key)) {
+        url.searchParams.delete(key);
+      }
+    }
+    url.searchParams.sort();
+    return url.toString();
+  } catch {
+    return "";
+  }
+}
+
+function isDomainOrSubdomain(hostname, domain) {
+  return hostname === domain || hostname.endsWith(`.${domain}`);
+}
+
+function sanitizeHeaderValue(value) {
+  return String(value || "").replace(/[\r\n]/g, "").trim().slice(0, 4096);
+}
+
+async function fetchWithLimits(url, options, externalSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const abortFromCaller = () => controller.abort();
+  if (externalSignal?.aborted) {
+    controller.abort();
+  } else {
+    externalSignal?.addEventListener("abort", abortFromCaller, { once: true });
+  }
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      const aborted = new Error(externalSignal?.aborted ? "搜索请求已取消。" : "搜索请求超时。");
+      aborted.code = externalSignal?.aborted ? "REQUEST_ABORTED" : "SEARCH_TIMEOUT";
+      throw aborted;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", abortFromCaller);
+  }
+}
+
+function searchErrorCode(status) {
+  if (status === 401 || status === 403) return "SEARCH_AUTH_FAILED";
+  if (status === 429) return "SEARCH_QUOTA_EXCEEDED";
+  if (status === 408 || status === 504) return "SEARCH_TIMEOUT";
+  return "SEARCH_ERROR";
+}
+
+async function readLimitedJson(response) {
+  const declaredLength = Number(response.headers.get("content-length") || 0);
+  if (declaredLength > MAX_RESPONSE_BYTES) {
+    throw new Error("搜索响应过大。");
+  }
+  const text = await readLimitedText(response, MAX_RESPONSE_BYTES, "搜索响应过大。");
+  return JSON.parse(text);
+}
+
+async function readLimitedText(response, maxBytes, errorMessage) {
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw new Error(errorMessage);
+    }
+    return text;
+  }
+  const chunks = [];
+  let size = 0;
+  const deadline = Date.now() + REQUEST_TIMEOUT_MS;
+  while (true) {
+    const { done, value } = await readWithDeadline(reader, deadline, "搜索响应超时。");
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new Error(errorMessage);
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+function readWithDeadline(reader, deadline, errorMessage) {
+  return new Promise((resolve, reject) => {
+    const remaining = Math.max(1, deadline - Date.now());
+    const timer = setTimeout(() => {
+      void reader.cancel();
+      reject(new Error(errorMessage));
+    }, remaining);
+    reader.read().then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
 }

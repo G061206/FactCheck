@@ -10,7 +10,7 @@
 
 ## 当前架构
 
-插件运行在纯插件模式，不需要启动本地 API 服务。
+插件运行在 BYOK 纯插件模式，不需要启动本地 API 服务。模型和可选搜索请求直接从扩展后台发送到用户授权的服务商域名。
 
 ```mermaid
 flowchart LR
@@ -47,6 +47,7 @@ flowchart TD
 - `apps/extension/manifest.json`：声明权限、内容脚本、后台脚本、设置页。
 - `apps/extension/src/content/content.js`：悬浮球、文本提取、抽屉 UI。
 - `apps/extension/src/background/service-worker.js`：消息路由、缓存、设置读取。
+- `apps/extension/src/background/byok-storage.js`：非敏感设置、会话/本地密钥和旧配置迁移。
 - `apps/extension/src/background/factcheck-core.js`：事实抽取、搜索、计算、模型判定核心逻辑。
 - `apps/extension/src/options/`：模型、Brave Search、站点开关和隐私设置。
 - `apps/api/`：保留为本地开发和测试参考，不再是插件运行必需项。
@@ -58,15 +59,14 @@ flowchart TD
 - `storage`：保存设置和可选本地缓存。
 - `activeTab`：用户点击扩展按钮后临时注入内容脚本。
 - `scripting`：动态注入内容脚本。
+- `alarms`：定时清理超过约 6 小时的本地报告缓存。
 
 默认 host permissions：
 
 - `https://*.zhihu.com/*`
 - `https://mp.weixin.qq.com/*`
-- `https://dashscope.aliyuncs.com/*`
-- `https://api.openai.com/*`
-- `https://api.deepseek.com/*`
-- `https://api.search.brave.com/*`
+
+模型、Brave Search 和其他启用站点均为可选 host permission。设置页只在保存或测试连接时请求当前配置实际需要的 origin；关闭站点或更换 Provider 后会撤销不再需要的授权。
 
 ## 设置项
 
@@ -84,7 +84,9 @@ flowchart TD
 
 - 只在用户确认后发送待核验文本。
 - 不读取输入框、私信、Cookie、账号资料或浏览历史。
-- API Key 保存在浏览器本机存储中，不硬编码进插件。
+- API Key 与普通设置分键保存且不在设置页回显；默认使用会话存储，长期本机保存需要用户主动选择。
+- 自定义 Provider 与可选站点按精确 origin 请求权限。
+- 页面 URL 在发送前移除查询参数和片段。
 - 所有模型输出在 UI 渲染前做 HTML 转义。
 - 来源链接在新标签页打开。
 

@@ -2,7 +2,7 @@
 
 一个运行在 Chrome / Edge 上的 AI 事实核验浏览器扩展。用户在知乎、微信公众号等文字页面中点击悬浮球，扩展会提取选中文本或页面正文，经用户确认后调用 OpenAI-compatible 模型和可选的 Brave Search，生成结构化事实核验报告。
 
-当前项目处于阶段一：优先跑通纯浏览器扩展闭环，不依赖本地服务或构建工具。
+当前采用 BYOK（Bring Your Own Key）模式：扩展直接调用用户选择的模型与搜索服务，不依赖项目自建中转服务。
 
 ## 功能概览
 
@@ -16,6 +16,8 @@
 - LLM 先抽取待核实事实清单，再结合搜索证据和本地计算生成结论。
 - 内置本地计算证据，例如涨幅、百分比对比。
 - 设置页支持模型配置、搜索 Key、站点开关和本地缓存开关。
+- 密钥默认只保存在当前浏览器会话；用户也可明确选择长期保存在本机。
+- 支持在保存前测试模型与 Brave Search 连接，并按 API 域名、可选站点精确申请权限。
 
 ## 使用方式
 
@@ -29,6 +31,8 @@
    - Base URL，例如 `https://dashscope.aliyuncs.com/compatible-mode/v1`
    - 模型，例如 `qwen3.6-plus`
    - Brave Search API Key，可选但建议填写
+   - 密钥保存方式：推荐“仅当前浏览器会话”
+   - 点击“测试连接”，确认模型和搜索服务可用
 6. 打开知乎或微信公众号文章页，点击右下角悬浮球开始核验。
 
 未配置 LLM API Key 时，扩展会提示先完成模型配置。未配置 Brave Search API Key 时，扩展不会进行网页搜索，但仍会执行事实抽取和本地计算。
@@ -36,11 +40,13 @@
 ## 隐私说明
 
 - 扩展只会在用户点击“开始核验”后发送文本。
-- API Key 保存在浏览器本机存储中。
+- API Key 与普通设置分开保存，设置页不会回显已保存的完整 Key。
+- 默认使用浏览器会话存储，关闭浏览器后清除；只有用户明确选择时才长期保存在本机扩展存储中。
 - 待核验文本会发送到用户配置的模型接口。
 - 配置 Brave Search API Key 后，扩展会把查询词发送到 Brave Search。
 - 扩展不会主动读取 Cookie、账号资料、私信、输入框内容或浏览历史。
 - 本地历史缓存默认关闭；开启后，相同文本的核验报告会在本机缓存约 6 小时。
+- 页面 URL 发送前会移除查询参数和片段，避免把 URL 中的临时令牌带给模型。
 
 ## 项目结构
 
@@ -103,7 +109,17 @@ npm run api:dev
 http://localhost:8787
 ```
 
-当前扩展采用纯插件模式，正常使用不需要启动这个 API。
+出于安全考虑，本地 API 默认只监听 `127.0.0.1`，浏览器跨域请求默认拒绝。若确需对外监听，必须同时配置：
+
+```text
+HOST=0.0.0.0
+FACTCHECK_API_TOKEN=<足够长的随机令牌>
+FACTCHECK_ALLOWED_ORIGINS=https://允许调用的前端域名
+```
+
+API 请求中的模型 Base URL 仅允许内置供应商地址。额外地址必须由服务端管理员通过逗号分隔的 `FACTCHECK_PROVIDER_BASE_URLS` 显式加入白名单。
+
+当前扩展采用 BYOK 纯插件模式，正常使用不需要启动这个 API。
 
 ## 核验流程
 
@@ -131,7 +147,7 @@ npm test
 然后把 `apps/extension` 目录内容打包为 ZIP。注意 ZIP 根目录必须直接包含 `manifest.json`：
 
 ```powershell
-Compress-Archive -Path apps\extension\* -DestinationPath factcheck-extension-v0.1.0.zip -Force
+Compress-Archive -Path apps\extension\* -DestinationPath factcheck-extension-v0.2.0.zip -Force
 ```
 
 发布到 Chrome Web Store 或 Microsoft Edge Add-ons 前，还需要补齐商店素材，例如扩展图标、截图、隐私政策链接和权限说明。
@@ -139,7 +155,6 @@ Compress-Archive -Path apps\extension\* -DestinationPath factcheck-extension-v0.
 ## 当前限制
 
 - 仍是零依赖原生 JS 实现，尚未引入 React / Vite。
-- 通用网页常驻悬浮球尚未做动态权限申请，当前主要通过工具栏点击临时注入。
 - 搜索证据依赖 Brave Search API Key。
 - 尚未加入真实浏览器扩展 E2E 自动化测试。
 - 发布商店前还需要补充 `icons` 和商店截图素材。

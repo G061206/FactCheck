@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "AI 事实核验悬浮球",
   "short_name": "FactCheck",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "在知乎、微信公众号等文字页面中，通过悬浮球触发 AI 事实核验。",
   "icons": {
     "16": "assets/icons/icon-16.png",
@@ -10,14 +10,10 @@
     "48": "assets/icons/icon-48.png",
     "128": "assets/icons/icon-128.png"
   },
-  "permissions": ["storage", "activeTab", "scripting"],
+  "permissions": ["storage", "activeTab", "scripting", "alarms"],
   "host_permissions": [
     "https://*.zhihu.com/*",
-    "https://mp.weixin.qq.com/*",
-    "https://dashscope.aliyuncs.com/*",
-    "https://api.openai.com/*",
-    "https://api.deepseek.com/*",
-    "https://api.search.brave.com/*"
+    "https://mp.weixin.qq.com/*"
   ],
   "optional_host_permissions": [
     "https://weibo.com/*",
@@ -45,7 +41,10 @@
         "https://*.zhihu.com/*",
         "https://mp.weixin.qq.com/*"
       ],
-      "js": ["src/content/content.js"],
+      "js": [
+        "src/content/zhihu-extractor.js",
+        "src/content/content.js"
+      ],
       "run_at": "document_idle",
       "all_frames": false
     }

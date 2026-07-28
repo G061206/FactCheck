@@ -38,6 +38,25 @@ body {
   margin-bottom: 20px;
 }
 
+.mode-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 13px 15px;
+  border: 1px solid #bcded7;
+  border-radius: 8px;
+  background: #effaf7;
+  color: #29423d;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.mode-banner strong {
+  color: var(--primary-dark);
+  white-space: nowrap;
+}
+
 .brand-mark {
   width: 48px;
   height: 48px;
@@ -139,10 +158,49 @@ p {
   grid-column: span 2;
 }
 
-.field span {
+.field span,
+.field > label {
   color: #263633;
   font-size: 13px;
   font-weight: 700;
+}
+
+.field small {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.secret-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.connection-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.connection-status {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.connection-status.is-success {
+  color: #07543d;
+}
+
+.connection-status.is-error,
+.field-error {
+  color: #9b2c22;
+}
+
+.field-error:empty {
+  display: none;
 }
 
 input[type="url"],
@@ -226,6 +284,28 @@ button {
   transition: background .14s ease, border-color .14s ease, transform .14s ease;
 }
 
+.button-secondary {
+  border-color: var(--line-strong);
+  background: var(--surface);
+  color: #29403b;
+}
+
+.button-secondary:hover {
+  border-color: #91aaa3;
+  background: #f4f8f6;
+  color: #182a26;
+}
+
+.button-small {
+  min-height: 42px;
+  padding: 0 12px;
+}
+
+button:disabled {
+  cursor: wait;
+  opacity: .62;
+}
+
 button:hover {
   background: var(--primary-dark);
   border-color: var(--primary-dark);
@@ -239,6 +319,25 @@ button:active {
   min-height: 20px;
   color: var(--primary-dark);
   font-size: 13px;
+}
+
+.permission-status {
+  margin-top: 12px;
+}
+
+.status-pill.is-ready {
+  color: #07543d;
+  background: #d9f3e7;
+}
+
+.status-pill.is-missing {
+  color: #72510b;
+  background: #fff0c9;
+}
+
+.status-pill.is-clearing {
+  color: #842018;
+  background: #ffe0dc;
 }
 
 code {
@@ -261,5 +360,19 @@ code {
 
   .span-2 {
     grid-column: auto;
+  }
+
+  .mode-banner {
+    display: grid;
+    gap: 4px;
+  }
+
+  footer {
+    flex-wrap: wrap;
+  }
+
+  #status {
+    width: 100%;
+    text-align: right;
   }
 }

@@ -7,7 +7,9 @@
   const FACTCHECK_MESSAGE = {
     CHECK: "FACTCHECK_CHECK",
     TOGGLE: "FACTCHECK_TOGGLE",
-    PROGRESS: "FACTCHECK_PROGRESS"
+    PROGRESS: "FACTCHECK_PROGRESS",
+    GET_PUBLIC_SETTINGS: "FACTCHECK_GET_PUBLIC_SETTINGS",
+    UPDATE_BALL_POSITION: "FACTCHECK_UPDATE_BALL_POSITION"
   };
 
   const CHECK_PROGRESS_STEPS = [
@@ -44,15 +46,6 @@
   ];
 
   const DEFAULT_SETTINGS = {
-    saveHistory: false,
-    aiProvider: {
-      type: "openaiApiKey",
-      providerPreset: "dashscope",
-      openaiApiKey: "",
-      openaiBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-      openaiModel: "qwen3.6-plus",
-      braveSearchApiKey: ""
-    },
     enabledSites: {
       zhihu: true,
       weixin: true,
@@ -71,15 +64,21 @@
     shadow: null,
     settings: DEFAULT_SETTINGS,
     currentPayload: null,
+    currentAnswerReference: null,
     isChecking: false,
     currentRequestId: null
   };
 
-  init();
+  const initialization = init();
 
   chrome.runtime.onMessage.addListener((message) => {
     if (message?.type === FACTCHECK_MESSAGE.TOGGLE) {
-      openPreview();
+      void initialization.then(async () => {
+        if (!state.shadow) {
+          mountUi();
+        }
+        await openPreview();
+      });
       return;
     }
     if (message?.type === FACTCHECK_MESSAGE.PROGRESS) {
@@ -96,22 +95,24 @@
   }
 
   async function loadSettings() {
-    const result = await chrome.storage.local.get({ factcheckSettings: DEFAULT_SETTINGS });
+    const result = await chrome.runtime.sendMessage({
+      type: FACTCHECK_MESSAGE.GET_PUBLIC_SETTINGS
+    });
+    const publicSettings = result?.ok ? result.settings : {};
     return {
       ...DEFAULT_SETTINGS,
-      ...result.factcheckSettings,
-      aiProvider: {
-        ...DEFAULT_SETTINGS.aiProvider,
-        ...(result.factcheckSettings?.aiProvider || {})
-      },
+      ...publicSettings,
       enabledSites: {
         ...DEFAULT_SETTINGS.enabledSites,
-        ...(result.factcheckSettings?.enabledSites || {})
+        ...(publicSettings?.enabledSites || {})
       }
     };
   }
 
   function mountUi() {
+    if (state.shadow) {
+      return;
+    }
     const host = document.createElement("div");
     host.id = "factcheck-floating-root";
     host.setAttribute("aria-live", "polite");
@@ -120,7 +121,7 @@
     host.style.zIndex = "2147483647";
     host.style.pointerEvents = "none";
 
-    const shadow = host.attachShadow({ mode: "open" });
+    const shadow = host.attachShadow({ mode: "closed" });
     shadow.innerHTML = `
       <style>${styles()}</style>
       <button class="fc-ball" title="AI 事实核验" aria-label="AI 事实核验">
@@ -161,6 +162,10 @@
       mountUi();
     }
 
+    const zhihuExtractor = getZhihuExtractor();
+    state.currentAnswerReference = site === "zhihu" && zhihuExtractor
+      ? zhihuExtractor.captureCurrentAnswer()
+      : null;
     openDrawer();
     renderCaptureOptions();
   }
@@ -247,7 +252,7 @@
       return;
     }
 
-    const escapedPreview = escapeHtml(payload.text.slice(0, 1200));
+    const escapedPreview = escapeHtml(payload.text);
     renderBody(`
       <div class="fc-section fc-workflow-card">
         <div class="fc-section-head">
@@ -257,7 +262,7 @@
           </div>
           <span class="fc-mini-pill">${escapeHtml(payload.site)}</span>
         </div>
-        <div class="fc-preview">${escapedPreview}${payload.text.length > 1200 ? "..." : ""}</div>
+        <div class="fc-preview">${escapedPreview}</div>
         <div class="fc-meta">${formatTextLength(payload)} · ${escapeHtml(payload.site)}</div>
       </div>
       <div class="fc-actions">
@@ -270,7 +275,10 @@
     state.shadow.querySelector(".fc-drawer-body [data-action='back']").addEventListener("click", renderCaptureOptions);
   }
 
-  async function startCheck() {
+  async function startCheck(event) {
+    if (!event?.isTrusted) {
+      return;
+    }
     if (!state.currentPayload || state.isChecking) {
       return;
     }
@@ -374,17 +382,20 @@
         const evidenceHtml = (claim.evidenceIds || [])
           .map((id) => sourceMap.get(id))
           .filter(Boolean)
-          .map((source) => source.url ? `
-            <a class="fc-source" href="${escapeAttr(source.url)}" target="_blank" rel="noreferrer">
-              <span>${escapeHtml(source.title || source.url)}</span>
-              <small>${escapeHtml(source.publisher || source.reliabilityHint || "source")}</small>
-            </a>
-          ` : `
-            <div class="fc-source">
-              <span>${escapeHtml(source.title || source.publisher || "本地证据")}</span>
-              <small>${escapeHtml(source.snippet || source.publisher || source.reliabilityHint || "source")}</small>
-            </div>
-          `)
+          .map((source) => {
+            const safeSourceUrl = sanitizeExternalUrl(source.url);
+            return safeSourceUrl ? `
+              <a class="fc-source" href="${escapeAttr(safeSourceUrl)}" target="_blank" rel="noopener noreferrer">
+                <span>${escapeHtml(source.title || safeSourceUrl)}</span>
+                <small>${escapeHtml(source.publisher || source.reliabilityHint || "source")}</small>
+              </a>
+            ` : `
+              <div class="fc-source">
+                <span>${escapeHtml(source.title || source.publisher || "本地证据")}</span>
+                <small>${escapeHtml(source.snippet || source.publisher || source.reliabilityHint || "source")}</small>
+              </div>
+            `;
+          })
           .join("");
         const explanation = humanizeEvidenceIds(claim.explanation || "暂无解释。", evidenceSources);
         const queryHtml = (claim.searchQueries || [])
@@ -554,18 +565,12 @@
       readFirstVisibleText("h1.QuestionHeader-title"),
       readFirstVisibleText(".QuestionHeader-detail")
     ].filter(Boolean);
-    const answer = findCurrentZhihuAnswer();
-    if (answer) {
-      await expandZhihuAnswer(answer);
-    }
-    const answerText = answer ? extractAnswerBodyText(answer, [
-      ".QuestionAnswer-content",
-      ".RichContent-inner .ztext",
-      ".RichContent-inner",
-      ".Post-RichTextContainer",
-      ".ContentItem-content",
-      ".ztext"
-    ]) : "";
+    const extractor = getZhihuExtractor();
+    const extracted = extractor
+      ? await extractor.extractCurrentAnswer(state.currentAnswerReference)
+      : null;
+    state.currentAnswerReference = extracted?.reference || state.currentAnswerReference;
+    const answerText = normalizeText(extracted?.text || "");
 
     if (answerText) {
       parts.push(answerText);
@@ -574,61 +579,8 @@
     return parts.join("\n\n") || extractPageText();
   }
 
-  function findCurrentZhihuAnswer() {
-    const answerId = location.pathname.match(/\/answer\/(\d+)/)?.[1];
-    if (answerId) {
-      const answerSelectors = [
-        `[data-answer-id="${answerId}"]`,
-        `[data-zop*="${answerId}"]`,
-        `[name="${answerId}"]`,
-        `a[href*="/answer/${answerId}"]`,
-        `meta[itemprop="url"][content*="/answer/${answerId}"]`
-      ];
-      for (const selector of answerSelectors) {
-        const node = document.querySelector(selector);
-        const answer = closestAnswerContainer(node);
-        if (answer) {
-          return answer;
-        }
-      }
-    }
-
-    const selectedAnswer = closestAnswerContainer(getSelectionRoot());
-    if (selectedAnswer) {
-      return selectedAnswer;
-    }
-
-    return Array.from(document.querySelectorAll(".AnswerItem, [data-za-detail-view-element_name='QuestionAnswer'], .QuestionAnswer-content, .ContentItem, article"))
-      .filter(isVisible)
-      .map((node) => ({
-        node,
-        textLength: normalizeText(node.innerText || node.textContent || "").length
-      }))
-      .filter((item) => item.textLength > 120)
-      .sort((a, b) => b.textLength - a.textLength)[0]?.node || null;
-  }
-
-  function closestAnswerContainer(node) {
-    const element = node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
-    if (!element) {
-      return null;
-    }
-    for (const selector of [".AnswerItem", "[data-za-detail-view-element_name='QuestionAnswer']", ".ContentItem", "article", ".QuestionAnswer-content"]) {
-      const container = element.closest(selector);
-      if (container) {
-        return container;
-      }
-    }
-    return null;
-  }
-
-  function getSelectionRoot() {
-    const selection = window.getSelection?.();
-    if (!selection?.rangeCount) {
-      return null;
-    }
-    const root = selection.getRangeAt(0).commonAncestorContainer;
-    return root.nodeType === Node.ELEMENT_NODE ? root : root.parentElement;
+  function getZhihuExtractor() {
+    return globalThis.FactCheckZhihuExtractor || null;
   }
 
   function readFirstVisibleText(selector, root = document) {
@@ -641,67 +593,6 @@
       }
     }
     return "";
-  }
-
-  async function expandZhihuAnswer(answer) {
-    const beforeLength = readElementText(answer).length;
-    const clicked = clickZhihuExpandControls(answer);
-    if (!clicked) {
-      return;
-    }
-
-    for (let attempt = 0; attempt < 12; attempt += 1) {
-      await delay(150);
-      const currentLength = readElementText(answer).length;
-      if (currentLength > beforeLength + 80 || !findZhihuExpandControls(answer).length) {
-        return;
-      }
-    }
-  }
-
-  function clickZhihuExpandControls(answer) {
-    const controls = findZhihuExpandControls(answer);
-    let clicked = 0;
-    for (const control of controls.slice(0, 3)) {
-      try {
-        control.click();
-        clicked += 1;
-      } catch {
-        // Ignore blocked synthetic clicks and continue with any other visible control.
-      }
-    }
-    return clicked > 0;
-  }
-
-  function findZhihuExpandControls(root) {
-    const candidates = Array.from(root.querySelectorAll("button, [role='button'], .ContentItem-more, .RichContent-moreButton"));
-    return candidates.filter((node) => {
-      if (!isVisible(node) || node.disabled) {
-        return false;
-      }
-      const text = normalizeText(node.innerText || node.textContent || node.getAttribute("aria-label") || "");
-      return /阅读全文|展开阅读全文|显示全部|展开全部|展开|Read more/i.test(text) ||
-        node.classList.contains("ContentItem-more") ||
-        node.classList.contains("RichContent-moreButton");
-    });
-  }
-
-  function extractAnswerBodyText(root, selectors) {
-    const bodyNodes = Array.from(root.querySelectorAll(selectors.join(",")));
-    const nodes = bodyNodes.length ? bodyNodes : [root];
-    return nodes
-      .filter((node) => isVisible(node) || readElementText(node).length > 20)
-      .map(readElementText)
-      .filter((text) => text.length > 20)
-      .sort((a, b) => b.length - a.length)[0] || "";
-  }
-
-  function readElementText(node) {
-    return normalizeText(node?.innerText || node?.textContent || "");
-  }
-
-  function delay(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   function extractBySelectors(selectors) {
@@ -785,22 +676,27 @@
   }
 
   function detectSite(hostname) {
-    if (hostname.endsWith("zhihu.com")) {
+    if (isDomainOrSubdomain(hostname, "zhihu.com")) {
       return "zhihu";
     }
     if (hostname === "mp.weixin.qq.com") {
       return "weixin";
     }
-    if (hostname.endsWith("weibo.com")) {
+    if (isDomainOrSubdomain(hostname, "weibo.com")) {
       return "weibo";
     }
-    if (hostname === "x.com" || hostname.endsWith(".x.com")) {
+    if (isDomainOrSubdomain(hostname, "x.com")) {
       return "x";
     }
-    if (hostname.endsWith("medium.com")) {
+    if (isDomainOrSubdomain(hostname, "medium.com")) {
       return "medium";
     }
     return "generic";
+  }
+
+  function isDomainOrSubdomain(hostname, domain) {
+    const normalized = String(hostname || "").toLowerCase();
+    return normalized === domain || normalized.endsWith(`.${domain}`);
   }
 
   function isEnabledForSite(currentSite, settings) {
@@ -869,7 +765,7 @@
     });
 
     ball.addEventListener("pointerup", async (event) => {
-      if (!drag || drag.pointerId !== event.pointerId) {
+      if (!event.isTrusted || !drag || drag.pointerId !== event.pointerId) {
         return;
       }
       const rect = ball.getBoundingClientRect();
@@ -878,13 +774,11 @@
       setTimeout(() => {
         suppressNextClick = false;
       }, 0);
-      await chrome.storage.local.set({
-        factcheckSettings: {
-          ...state.settings,
-          ballPosition: {
-            left: Math.round(rect.left),
-            top: Math.round(rect.top)
-          }
+      await chrome.runtime.sendMessage({
+        type: FACTCHECK_MESSAGE.UPDATE_BALL_POSITION,
+        payload: {
+          left: Math.round(rect.left),
+          top: Math.round(rect.top)
         }
       });
     });
@@ -910,6 +804,9 @@
   function sanitizeUrl(value) {
     try {
       const url = new URL(value);
+      if (!["http:", "https:"].includes(url.protocol)) {
+        return "";
+      }
       for (const key of [...url.searchParams.keys()]) {
         if (/^(utm_|spm|fbclid|gclid|from|share_)/i.test(key)) {
           url.searchParams.delete(key);
@@ -917,7 +814,19 @@
       }
       return url.toString();
     } catch {
-      return value;
+      return "";
+    }
+  }
+
+  function sanitizeExternalUrl(value) {
+    try {
+      const url = new URL(String(value || ""));
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+        return "";
+      }
+      return url.toString();
+    } catch {
+      return "";
     }
   }
 
@@ -1086,9 +995,8 @@
       .fc-kicker, .fc-meta { color: #64736e; font-size: 12px; }
       .fc-preview {
         margin: 10px 0;
-        max-height: 260px;
-        overflow: auto;
         white-space: pre-wrap;
+        overflow-wrap: anywhere;
         line-height: 1.65;
         font-size: 14px;
       }
